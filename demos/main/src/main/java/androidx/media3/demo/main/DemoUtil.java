@@ -87,8 +87,18 @@ public final class DemoUtil {
                 ? DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
                 : DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             : DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF;
-    return new DefaultRenderersFactory(context.getApplicationContext())
-        .setExtensionRendererMode(extensionRendererMode);
+
+
+    final DefaultRenderersFactory renderersFactory = new DefaultRenderersFactory(context.getApplicationContext())
+        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+//        .forceDisableMediaCodecAsynchronousQueueing()
+//        .setEnableAudioFloatOutput(true)
+        ;
+
+    return renderersFactory;
+//
+//    return new DefaultRenderersFactory(context.getApplicationContext())
+//        .setExtensionRendererMode(extensionRendererMode);
   }
 
   @OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)

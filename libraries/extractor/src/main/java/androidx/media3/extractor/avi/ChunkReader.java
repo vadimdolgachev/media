@@ -21,9 +21,14 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static java.lang.annotation.ElementType.TYPE_USE;
 
 import androidx.annotation.IntDef;
+import androidx.annotation.Nullable;
 import androidx.media3.common.C;
+import androidx.media3.common.MimeTypes;
+import androidx.media3.common.util.Log;
+import androidx.media3.common.util.ParsableByteArray;
 import androidx.media3.common.util.Util;
 import androidx.media3.extractor.ExtractorInput;
+import androidx.media3.extractor.MpegAudioUtil;
 import androidx.media3.extractor.SeekMap;
 import androidx.media3.extractor.SeekPoint;
 import androidx.media3.extractor.TrackOutput;
@@ -36,6 +41,7 @@ import java.util.Arrays;
 
 /** Reads chunks holding sample data. */
 /* package */ final class ChunkReader {
+  private static final String TAG = "ChunkReader";
 
   /** Parser states. */
   @Documented
@@ -64,6 +70,23 @@ import java.util.Arrays;
 
   private final long durationUs;
 
+  /** Whether this track contains MPEG audio (MP1/MP2/MP3). */
+  private final boolean isMpegAudio;
+
+
+
+  /** Running timestamp for MPEG audio frames, in microseconds. */
+  private long mpegAudioTimeUs;
+
+  /** Bytes remaining in the current MPEG audio frame. 0 means seeking a new frame. */
+  private int frameRemaining;
+
+  /** Scratch buffer for MPEG audio header detection. */
+  private ParsableByteArray scratch;
+
+  /** Reusable MPEG audio header instance. */
+  private MpegAudioUtil.Header mpegAudioHeader;
+
   private int chunkCount;
   private int currentChunkSize;
   private int bytesRemainingInCurrentChunk;
@@ -77,7 +100,11 @@ import java.util.Arrays;
   private long[] keyFrameOffsets;
   private int[] keyFrameIndices;
 
-  public ChunkReader(int id, AviStreamHeaderChunk streamHeaderChunk, TrackOutput trackOutput) {
+  public ChunkReader(
+      int id,
+      AviStreamHeaderChunk streamHeaderChunk,
+      TrackOutput trackOutput,
+      @Nullable String sampleMimeType) {
     this.streamHeaderChunk = streamHeaderChunk;
     @C.TrackType int trackType = streamHeaderChunk.getTrackType();
     checkArgument(trackType == TRACK_TYPE_AUDIO || trackType == TRACK_TYPE_VIDEO);
@@ -92,6 +119,20 @@ import java.util.Arrays;
     keyFrameOffsets = new long[INITIAL_INDEX_SIZE];
     keyFrameIndices = new int[INITIAL_INDEX_SIZE];
     chunkCount = streamHeaderChunk.length;
+    isMpegAudio =
+        MimeTypes.AUDIO_MPEG.equals(sampleMimeType)
+            || MimeTypes.AUDIO_MPEG_L1.equals(sampleMimeType)
+            || MimeTypes.AUDIO_MPEG_L2.equals(sampleMimeType);
+    Log.d(TAG, "ChunkReader created: streamId=" + id + ", mimeType=" + sampleMimeType
+        + ", isMpegAudio=" + isMpegAudio + ", chunkCount=" + chunkCount
+        + ", durationUs=" + durationUs);
+    if (isMpegAudio) {
+      mpegAudioTimeUs = getChunkTimestampUs(currentChunkIndex);
+      frameRemaining = 0;
+      scratch = new ParsableByteArray(8);
+      mpegAudioHeader = new MpegAudioUtil.Header();
+      Log.d(TAG, "Initial mpegAudioTimeUs=" + mpegAudioTimeUs);
+    }
   }
 
   public void appendIndexChunk(long offset, boolean isKeyFrame) {
@@ -161,6 +202,10 @@ import java.util.Arrays;
    * parsed.
    */
   public boolean onChunkData(ExtractorInput input) throws IOException {
+    Log.d(TAG, "onChunkData: isMpegAudio=" + isMpegAudio + ", remaining=" + bytesRemainingInCurrentChunk);
+    if (isMpegAudio) {
+      return parseMpegAudioIncrementally(input);
+    }
     bytesRemainingInCurrentChunk -=
         trackOutput.sampleData(input, bytesRemainingInCurrentChunk, false);
     boolean done = bytesRemainingInCurrentChunk == 0;
@@ -178,6 +223,149 @@ import java.util.Arrays;
     return done;
   }
 
+
+  private int readScratch(ExtractorInput input, int bytes) throws IOException {
+    int toRead = Math.min(bytes, bytesRemainingInCurrentChunk);
+    scratch.ensureCapacity(scratch.limit() + toRead);
+    int read = input.read(scratch.getData(), scratch.limit(), toRead);
+    if (read == C.RESULT_END_OF_INPUT) {
+      return read;
+    }
+    bytesRemainingInCurrentChunk -= read;
+    scratch.setLimit(scratch.limit() + read);
+    return read;
+  }
+
+  private boolean findFrame(ExtractorInput input) throws IOException {
+    int toRead = 4;
+    while (bytesRemainingInCurrentChunk > 0 && readScratch(input, toRead) != C.RESULT_END_OF_INPUT) {
+      while (scratch.bytesLeft() >= 4) {
+        int headerData = scratch.readInt();
+        if (mpegAudioHeader.setForHeaderData(headerData)) {
+          // Validate the parsed header values
+          if (mpegAudioHeader.frameSize <= 0 || mpegAudioHeader.frameSize > 10000 ||
+              mpegAudioHeader.sampleRate <= 0 || mpegAudioHeader.channels <= 0) {
+            Log.w(TAG, "findFrame: invalid header values, frameSize=" + mpegAudioHeader.frameSize +
+                  ", sampleRate=" + mpegAudioHeader.sampleRate + ", channels=" + mpegAudioHeader.channels);
+            scratch.skipBytes(-3);
+            continue;
+          }
+          scratch.skipBytes(-4);
+          frameRemaining = mpegAudioHeader.frameSize;
+          Log.d(TAG, "findFrame: found frame, frameSize=" + mpegAudioHeader.frameSize +
+                ", samplesPerFrame=" + mpegAudioHeader.samplesPerFrame +
+                ", sampleRate=" + mpegAudioHeader.sampleRate +
+                ", channels=" + mpegAudioHeader.channels);
+          return true;
+        }
+        scratch.skipBytes(-3);
+      }
+      toRead = Math.min(bytesRemainingInCurrentChunk, 16);
+    }
+    Log.w(TAG, "findFrame: no frame found, bytesRemaining=" + bytesRemainingInCurrentChunk);
+    return false;
+  }
+
+  private boolean parseMpegAudioIncrementally(ExtractorInput input) throws IOException {
+    Log.d(TAG, "parseMpegAudioIncrementally: chunkIndex=" + currentChunkIndex
+        + ", chunkSize=" + currentChunkSize
+        + ", remaining=" + bytesRemainingInCurrentChunk
+        + ", frameRemaining=" + frameRemaining);
+
+    // Calculate chunk timing from AVI container
+    long chunkStartTimeUs = getCurrentChunkTimestampUs();
+    long chunkEndTimeUs = getChunkTimestampUs(currentChunkIndex + 1);
+    long chunkDurationUs = chunkEndTimeUs - chunkStartTimeUs;
+    Log.d(TAG, "Chunk timing: start=" + chunkStartTimeUs + "us, end=" + chunkEndTimeUs + "us, duration=" + chunkDurationUs + "us");
+
+    if (currentChunkSize == 0) {
+      // Empty chunk, advance time by chunk duration
+      Log.d(TAG, "Empty chunk, skipping");
+      mpegAudioTimeUs += chunkDurationUs;
+      advanceCurrentChunk();
+      return true;
+    }
+
+
+    boolean foundFrameInChunk = false;
+    while (bytesRemainingInCurrentChunk > 0) {
+      if (frameRemaining > 0) {
+        foundFrameInChunk = true;
+      }
+      if (frameRemaining == 0) {
+        // Find next MP3 frame header
+        if (!findFrame(input)) {
+          if (scratch.limit() >= bytesRemainingInCurrentChunk) {
+            // No valid header found in entire chunk
+            Log.w(TAG, "No MP3 frame header found in chunk, skipping remaining bytes");
+            if (scratch.limit() > 0) {
+                byte[] data = scratch.getData();
+                StringBuilder hex = new StringBuilder();
+                for (int i = 0; i < Math.min(16, scratch.limit()); i++) {
+                    hex.append(String.format("%02x ", data[i]));
+                }
+                Log.w(TAG, "First " + Math.min(16, scratch.limit()) + " bytes of chunk: " + hex);
+            }
+            scratch.reset(0);
+            // Skip remaining bytes and advance time by proportional duration?
+            // We'll advance time based on chunk duration minus already processed frames.
+            // For simplicity, skip bytes without advancing extra time.
+            input.skipFully(bytesRemainingInCurrentChunk);
+            bytesRemainingInCurrentChunk = 0;
+            break;
+          } else {
+            // Need more data to search
+            Log.d(TAG, "Partial frame search, need more data");
+            return false;
+          }
+        }
+        foundFrameInChunk = true;
+      }
+
+      // Output any data in scratch buffer first
+      int scratchBytes = scratch.bytesLeft();
+      if (scratchBytes > 0) {
+        trackOutput.sampleData(scratch, scratchBytes);
+        frameRemaining -= scratchBytes;
+        scratch.reset(0);
+      }
+
+      // Output remaining frame data from input
+      int bytesToRead = Math.min(frameRemaining, bytesRemainingInCurrentChunk);
+      int bytesRead = trackOutput.sampleData(input, bytesToRead, false);
+      frameRemaining -= bytesRead;
+      bytesRemainingInCurrentChunk -= bytesRead;
+
+      if (frameRemaining == 0) {
+        // Complete frame
+        if (mpegAudioHeader.frameSize > 0 && mpegAudioHeader.frameSize <= 10000) {
+          trackOutput.sampleMetadata(
+              mpegAudioTimeUs,
+              C.BUFFER_FLAG_KEY_FRAME,
+              mpegAudioHeader.frameSize,
+              0,
+              null);
+          // Advance time based on actual samples
+          mpegAudioTimeUs += (mpegAudioHeader.samplesPerFrame * C.MICROS_PER_SECOND)
+                             / mpegAudioHeader.sampleRate;
+          Log.d(TAG, "Frame completed, timeUs=" + mpegAudioTimeUs);
+        } else {
+          Log.e(TAG, "Invalid frame size: " + mpegAudioHeader.frameSize);
+        }
+      }
+    }
+
+    if (!foundFrameInChunk) {
+      mpegAudioTimeUs += chunkDurationUs;
+    }
+
+    if (bytesRemainingInCurrentChunk == 0) {
+      advanceCurrentChunk();
+      return true;
+    }
+    return false;
+  }
+
   public void seekToPosition(long position) {
     if (indexSize == 0) {
       currentChunkIndex = 0;
@@ -186,6 +374,12 @@ import java.util.Arrays;
           Util.binarySearchFloor(
               keyFrameOffsets, position, /* inclusive= */ true, /* stayInBounds= */ true);
       currentChunkIndex = keyFrameIndices[index];
+    }
+    // Reset MPEG audio timestamp tracking on seek
+    if (isMpegAudio) {
+      mpegAudioTimeUs = getChunkTimestampUs(currentChunkIndex);
+      frameRemaining = 0;
+      scratch.reset(0);
     }
   }
 

@@ -722,6 +722,19 @@
         "uri": "https://html5demos.com/assets/dizzy.mp4"
       },
       {
+        "name": "scrubs.s01e01.dvdrip.rus.eng.novafilm.tv.avi",
+        "uri": "http://ci.iptv.elt/btv_tmp/scrubs.s01e01.dvdrip.rus.eng.novafilm.tv.avi"
+      },
+
+      {
+        "name": "37NBBYIWKROIAH6EG6E6KDKDECQZZ3ZJ25QBNVA.avi",
+        "uri": "http://ci.iptv.elt/btv_tmp/37NBBYIWKROIAH6EG6E6KDKDECQZZ3ZJ25QBNVA.avi"
+      },
+      {
+        "name": "bbb_sunflower_1080p_60fps_normal",
+        "uri": "http://ci.iptv.elt/btv_tmp/test_aac_ac3/bbb_sunflower_1080p_60fps_normal.mp4"
+      },
+      {
         "name": "Apple 10s (AAC)",
         "uri": "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_4x3/gear0/fileSequence0.aac"
       },
