@@ -89,6 +89,10 @@ import java.util.Arrays;
 
   /** Last output audio timestamp for monotonicity check. */
   private long lastOutputAudioTimeUs = C.TIME_UNSET;
+  /** Duration of a single MPEG audio frame in microseconds. */
+  private long mpegFrameDurationUs;
+  /** Total number of MPEG audio frames output so far. */
+  private int totalMpegFramesOutput;
 
   private int chunkCount;
   private int currentChunkSize;
@@ -128,12 +132,15 @@ import java.util.Arrays;
             || MimeTypes.AUDIO_MPEG_L2.equals(sampleMimeType);
     Log.d(TAG, "ChunkReader created: streamId=" + id + ", mimeType=" + sampleMimeType
         + ", isMpegAudio=" + isMpegAudio + ", chunkCount=" + chunkCount
-        + ", durationUs=" + durationUs);
+        + ", durationUs=" + durationUs + ", initialFrames=" + streamHeaderChunk.initialFrames
+        + ", sampleSize=" + streamHeaderChunk.sampleSize);
     if (isMpegAudio) {
-      mpegAudioTimeUs = getChunkTimestampUs(currentChunkIndex);
+      mpegAudioTimeUs = getChunkTimestampUs(0);
       frameRemaining = 0;
       scratch = new ParsableByteArray(8192);
       mpegAudioHeader = new MpegAudioUtil.Header();
+      mpegFrameDurationUs = 0;
+      totalMpegFramesOutput = 0;
       Log.d(TAG, "Initial mpegAudioTimeUs=" + mpegAudioTimeUs);
     }
   }
@@ -152,6 +159,8 @@ import java.util.Arrays;
       indexSize++;
     }
     indexChunkCount++;
+    Log.d(TAG, "appendIndexChunk: offset=" + offset + ", isKeyFrame=" + isKeyFrame
+        + ", indexSize=" + indexSize + ", indexChunkCount=" + indexChunkCount);
   }
 
   public void advanceCurrentChunk() {
@@ -179,11 +188,13 @@ import java.util.Arrays;
   public void commitIndex() {
     keyFrameOffsets = Arrays.copyOf(keyFrameOffsets, indexSize);
     keyFrameIndices = Arrays.copyOf(keyFrameIndices, indexSize);
-    if (isAudio() && streamHeaderChunk.sampleSize != 0 && indexSize > 0) {
+    if (isAudio() && indexSize > 0) {
       // In some files the AVI stream header chunk for audio has the number of bytes of audio in
       // dwLength instead of the number of chunks. Overwrite the chunk size to use the size of the
       // index, which should match the number of chunks because we only support formats where every
       // audio sample is a sync sample, and every sync sample should be in the index.
+      Log.d(TAG, "commitIndex: correcting audio chunkCount from " + chunkCount + " to " + indexSize
+          + " (sampleSize=" + streamHeaderChunk.sampleSize + ")");
       chunkCount = indexSize;
     }
   }
@@ -224,8 +235,11 @@ import java.util.Arrays;
     boolean done = bytesRemainingInCurrentChunk == 0;
     if (done) {
       if (currentChunkSize > 0) {
+        long timestampUs = getCurrentChunkTimestampUs();
+        Log.d(TAG, "Output sample: chunkIndex=" + currentChunkIndex + ", timeUs=" + timestampUs
+            + ", size=" + currentChunkSize + ", isKeyFrame=" + isCurrentFrameAKeyFrame());
         trackOutput.sampleMetadata(
-            getCurrentChunkTimestampUs(),
+            timestampUs,
             (isCurrentFrameAKeyFrame() ? C.BUFFER_FLAG_KEY_FRAME : 0),
             currentChunkSize,
             0,
@@ -385,6 +399,9 @@ import java.util.Arrays;
           long frameStartTimeUs = mpegAudioTimeUs;
           long frameDurationUs = (mpegAudioHeader.samplesPerFrame * C.MICROS_PER_SECOND)
                                  / mpegAudioHeader.sampleRate;
+          // Store frame duration for seek estimation
+          mpegFrameDurationUs = frameDurationUs;
+          totalMpegFramesOutput++;
           // Check monotonicity
           if (lastOutputAudioTimeUs != C.TIME_UNSET && frameStartTimeUs <= lastOutputAudioTimeUs) {
             Log.w(TAG, "Non-monotonic audio timestamp! previous=" + lastOutputAudioTimeUs
@@ -440,7 +457,26 @@ import java.util.Arrays;
       mpegAudioTimeUs = getChunkTimestampUs(currentChunkIndex);
       frameRemaining = 0;
       scratch.reset(0);
-      lastOutputAudioTimeUs = C.TIME_UNSET;
+      // Keep lastOutputAudioTimeUs to maintain monotonic continuity across seeks
+      // If we have frame duration, adjust mpegAudioTimeUs to be monotonic if needed
+      if (mpegFrameDurationUs > 0 && lastOutputAudioTimeUs != C.TIME_UNSET) {
+        if (mpegAudioTimeUs <= lastOutputAudioTimeUs) {
+          // Ensure monotonic progression: set to last output time plus one frame duration
+          mpegAudioTimeUs = lastOutputAudioTimeUs + mpegFrameDurationUs;
+          Log.d(TAG, "Adjusted audio timestamp after seek to maintain monotonicity: " + mpegAudioTimeUs);
+        }
+      }
+      // Recompute total frames output based on current audio time
+      if (mpegFrameDurationUs > 0) {
+        totalMpegFramesOutput = (int) ((mpegAudioTimeUs - getChunkTimestampUs(0)) / mpegFrameDurationUs);
+        if (totalMpegFramesOutput < 0) {
+          totalMpegFramesOutput = 0;
+        }
+      } else {
+        totalMpegFramesOutput = 0;
+      }
+      Log.d(TAG, "Seek to chunk " + currentChunkIndex + ", audio timeUs=" + mpegAudioTimeUs
+          + ", totalFrames=" + totalMpegFramesOutput);
     }
   }
 
