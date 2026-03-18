@@ -87,12 +87,12 @@ import java.util.Arrays;
   /** Reusable MPEG audio header instance. */
   private MpegAudioUtil.Header mpegAudioHeader;
 
-  /** Last output audio timestamp for monotonicity check. */
-  private long lastOutputAudioTimeUs = C.TIME_UNSET;
-  /** Duration of a single MPEG audio frame in microseconds. */
-  private long mpegFrameDurationUs;
-  /** Total number of MPEG audio frames output so far. */
-  private int totalMpegFramesOutput;
+  /** Anchor timestamp from AVI container for soft sync (set once after seek). */
+  private long anchorTimeUs;
+  /** Sample count at the time anchor was set. */
+  private long anchorSamples;
+  /** Total audio samples output (sample-accurate clock). */
+  private long totalSamplesOutput;
 
   private int chunkCount;
   private int currentChunkSize;
@@ -135,13 +135,14 @@ import java.util.Arrays;
         + ", durationUs=" + durationUs + ", initialFrames=" + streamHeaderChunk.initialFrames
         + ", sampleSize=" + streamHeaderChunk.sampleSize);
     if (isMpegAudio) {
-      mpegAudioTimeUs = getChunkTimestampUs(0);
+      mpegAudioTimeUs = 0;
       frameRemaining = 0;
       scratch = new ParsableByteArray(8192);
       mpegAudioHeader = new MpegAudioUtil.Header();
-      mpegFrameDurationUs = 0;
-      totalMpegFramesOutput = 0;
-      Log.d(TAG, "Initial mpegAudioTimeUs=" + mpegAudioTimeUs);
+      anchorTimeUs = C.TIME_UNSET;
+      anchorSamples = 0;
+      totalSamplesOutput = 0;
+      Log.d(TAG, "MPEG audio initialized with sample-accurate timing");
     }
   }
 
@@ -228,6 +229,24 @@ import java.util.Arrays;
   public boolean onChunkData(ExtractorInput input) throws IOException {
     Log.d(TAG, "onChunkData: isMpegAudio=" + isMpegAudio + ", remaining=" + bytesRemainingInCurrentChunk);
     if (isMpegAudio) {
+      if (mpegAudioHeader != null) {
+        if (mpegAudioHeader.sampleRate > 0) {
+          long expectedTimeUs =
+              (totalSamplesOutput * C.MICROS_PER_SECOND)
+                  / mpegAudioHeader.sampleRate;
+
+          long driftUs = mpegAudioTimeUs - expectedTimeUs;
+
+          Log.d(TAG,
+              "AUDIO frame:"
+                  + " chunk=" + currentChunkIndex
+                  + " timeUs=" + mpegAudioTimeUs
+                  + " expectedUs=" + expectedTimeUs
+                  + " driftUs=" + driftUs
+                  + " samples=" + totalSamplesOutput
+          );
+        }
+      }
       return parseMpegAudioIncrementally(input);
     }
     bytesRemainingInCurrentChunk -=
@@ -269,8 +288,9 @@ import java.util.Arrays;
       while (scratch.bytesLeft() >= 4) {
         int headerData = scratch.peekInt();
         if (mpegAudioHeader.setForHeaderData(headerData)) {
-          // Validate the parsed header values
-          if (mpegAudioHeader.frameSize <= 0 || mpegAudioHeader.frameSize > 10000 ||
+          // Validate the parsed header values with stricter bounds
+          // MP3 frame size is typically 24-2000 bytes (not 10000)
+          if (mpegAudioHeader.frameSize < 24 || mpegAudioHeader.frameSize > 3000 ||
               mpegAudioHeader.sampleRate <= 0 || mpegAudioHeader.channels <= 0) {
             Log.w(TAG, "findFrame: invalid header values, frameSize=" + mpegAudioHeader.frameSize +
                   ", sampleRate=" + mpegAudioHeader.sampleRate + ", channels=" + mpegAudioHeader.channels);
@@ -327,7 +347,7 @@ import java.util.Arrays;
         // Find next MP3 frame header
         if (!findFrame(input)) {
           // No valid header found with current data
-          if (scratch.limit() >= bytesRemainingInCurrentChunk) {
+          if (bytesRemainingInCurrentChunk == 0) {
             // Searched all remaining bytes in chunk, no frame found
             Log.w(TAG, "No MP3 frame header found in remaining chunk data");
             // Keep buffered bytes for next chunk (cross-chunk frame possibility)
@@ -336,7 +356,7 @@ import java.util.Arrays;
           } else {
             // Need more data to search for header
             Log.d(TAG, "Partial frame search, need more data");
-            return false;
+            continue;
           }
         }
       }
@@ -384,6 +404,10 @@ import java.util.Arrays;
       if (frameRemaining > 0 && bytesRemainingInCurrentChunk > 0) {
         int bytesToRead = Math.min(frameRemaining, bytesRemainingInCurrentChunk);
         int bytesRead = trackOutput.sampleData(input, bytesToRead, false);
+        if (bytesRead == 0) {
+          Log.w(TAG, "No progress in input read, breaking to avoid infinite loop");
+          break;
+        }
         frameRemaining -= bytesRead;
         bytesRemainingInCurrentChunk -= bytesRead;
         // Sanity check
@@ -395,29 +419,32 @@ import java.util.Arrays;
 
       if (frameRemaining == 0) {
         // Complete frame
-        if (mpegAudioHeader.frameSize > 0 && mpegAudioHeader.frameSize <= 10000) {
-          long frameStartTimeUs = mpegAudioTimeUs;
-          long frameDurationUs = (mpegAudioHeader.samplesPerFrame * C.MICROS_PER_SECOND)
-                                 / mpegAudioHeader.sampleRate;
-          // Store frame duration for seek estimation
-          mpegFrameDurationUs = frameDurationUs;
-          totalMpegFramesOutput++;
-          // Check monotonicity
-          if (lastOutputAudioTimeUs != C.TIME_UNSET && frameStartTimeUs <= lastOutputAudioTimeUs) {
-            Log.w(TAG, "Non-monotonic audio timestamp! previous=" + lastOutputAudioTimeUs
-                + ", current=" + frameStartTimeUs + ", diff=" + (frameStartTimeUs - lastOutputAudioTimeUs) + "us");
+        if (mpegAudioHeader.frameSize >= 24 && mpegAudioHeader.frameSize <= 3000) {
+          // Set anchor on first frame after seek/start
+          if (anchorTimeUs == C.TIME_UNSET) {
+            anchorTimeUs = getChunkTimestampUs(currentChunkIndex);
+            anchorSamples = totalSamplesOutput;
+            Log.d(TAG, "Anchored audio timeline: chunkIndex=" + currentChunkIndex
+                + ", anchorTimeUs=" + anchorTimeUs + ", anchorSamples=" + anchorSamples);
           }
-          lastOutputAudioTimeUs = frameStartTimeUs;
+
+          // Compute timestamp FIRST (start of frame, before adding samples)
+          mpegAudioTimeUs = anchorTimeUs
+              + ((totalSamplesOutput - anchorSamples) * C.MICROS_PER_SECOND)
+              / mpegAudioHeader.sampleRate;
 
           trackOutput.sampleMetadata(
-              frameStartTimeUs,
+              mpegAudioTimeUs,
               C.BUFFER_FLAG_KEY_FRAME,
               mpegAudioHeader.frameSize,
               0,
               null);
-          // Advance time based on actual samples
-          mpegAudioTimeUs += frameDurationUs;
-          Log.d(TAG, "Frame completed, timeUs=" + frameStartTimeUs + ", duration=" + frameDurationUs + "us");
+
+          // Then accumulate samples for next frame
+          totalSamplesOutput += mpegAudioHeader.samplesPerFrame;
+
+          Log.d(TAG, "AUDIO frame: chunk=" + currentChunkIndex + " timeUs=" + mpegAudioTimeUs
+              + " samples=" + totalSamplesOutput);
         } else {
           Log.e(TAG, "Invalid frame size: " + mpegAudioHeader.frameSize);
         }
@@ -425,13 +452,15 @@ import java.util.Arrays;
     }
 
     // Compact scratch buffer: move remaining data to front
-    if (scratch.bytesLeft() > 0) {
+    int remaining = scratch.bytesLeft();
+    if (remaining > 0) {
       byte[] data = scratch.getData();
       int position = scratch.getPosition();
-      int remaining = scratch.bytesLeft();
-      System.arraycopy(data, position, data, 0, remaining);
-      scratch.setPosition(0);
-      scratch.setLimit(remaining);
+      if (position > 0) {
+        System.arraycopy(data, position, data, 0, remaining);
+        scratch.setPosition(0);
+        scratch.setLimit(remaining);
+      }
     } else {
       scratch.reset(0);
     }
@@ -454,29 +483,14 @@ import java.util.Arrays;
     }
     // Reset MPEG audio timestamp tracking on seek
     if (isMpegAudio) {
-      mpegAudioTimeUs = getChunkTimestampUs(currentChunkIndex);
+      mpegAudioTimeUs = C.TIME_UNSET;  // No longer used for timing
       frameRemaining = 0;
       scratch.reset(0);
-      // Keep lastOutputAudioTimeUs to maintain monotonic continuity across seeks
-      // If we have frame duration, adjust mpegAudioTimeUs to be monotonic if needed
-      if (mpegFrameDurationUs > 0 && lastOutputAudioTimeUs != C.TIME_UNSET) {
-        if (mpegAudioTimeUs <= lastOutputAudioTimeUs) {
-          // Ensure monotonic progression: set to last output time plus one frame duration
-          mpegAudioTimeUs = lastOutputAudioTimeUs + mpegFrameDurationUs;
-          Log.d(TAG, "Adjusted audio timestamp after seek to maintain monotonicity: " + mpegAudioTimeUs);
-        }
-      }
-      // Recompute total frames output based on current audio time
-      if (mpegFrameDurationUs > 0) {
-        totalMpegFramesOutput = (int) ((mpegAudioTimeUs - getChunkTimestampUs(0)) / mpegFrameDurationUs);
-        if (totalMpegFramesOutput < 0) {
-          totalMpegFramesOutput = 0;
-        }
-      } else {
-        totalMpegFramesOutput = 0;
-      }
-      Log.d(TAG, "Seek to chunk " + currentChunkIndex + ", audio timeUs=" + mpegAudioTimeUs
-          + ", totalFrames=" + totalMpegFramesOutput);
+      // Reset anchor - will be re-established from first decoded frame after seek
+      anchorTimeUs = C.TIME_UNSET;
+      anchorSamples = 0;
+      totalSamplesOutput = 0;
+      Log.d(TAG, "Seek to chunk " + currentChunkIndex + ", audio timeline reset");
     }
   }
 
