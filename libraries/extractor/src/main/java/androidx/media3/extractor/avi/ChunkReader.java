@@ -176,14 +176,14 @@ import java.util.Arrays;
     // Average duration per chunk (frame)
     // Account for initialFrames: frames before initialFrames appear at negative times
     if (streamHeaderChunk.initialFrames == 0) {
-      return durationUs / chunkCount;
+      return Util.scaleLargeTimestamp(1, durationUs, chunkCount);
     }
     long framesInPositiveTimeline = chunkCount - streamHeaderChunk.initialFrames;
     if (framesInPositiveTimeline <= 0) {
       // All frames before time 0 - shouldn't happen, but return safe value
       return durationUs;
     }
-    return durationUs / framesInPositiveTimeline;
+    return Util.scaleLargeTimestamp(1, durationUs, framesInPositiveTimeline);
   }
 
   public void commitIndex() {
@@ -540,7 +540,7 @@ import java.util.Arrays;
     // Frame N appears at time 0, frame (chunkCount-1) appears at time durationUs
     if (streamHeaderChunk.initialFrames == 0) {
       // Simple case: all frames in positive timeline
-      return durationUs * chunkIndex / chunkCount;
+      return Util.scaleLargeTimestamp(chunkIndex, durationUs, chunkCount);
     }
 
     // Calculate frames in positive timeline
@@ -553,7 +553,8 @@ import java.util.Arrays;
     // Frame position relative to initialFrames (can be negative for frames before timeline start)
     long positionRelativeToInitialFrames = chunkIndex - streamHeaderChunk.initialFrames;
     // Calculate timestamp: durationUs * position / framesInPositiveTimeline (clamp to non-negative)
-    long timestamp = durationUs * positionRelativeToInitialFrames / framesInPositiveTimeline;
+    long timestamp = Util.scaleLargeTimestamp(
+        positionRelativeToInitialFrames, durationUs, framesInPositiveTimeline);
     // Clamp to non-negative as MediaExtractor doesn't support negative timestamps
     return Math.max(0, timestamp);
   }

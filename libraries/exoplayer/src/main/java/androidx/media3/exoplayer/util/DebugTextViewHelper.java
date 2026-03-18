@@ -25,6 +25,7 @@ import androidx.media3.common.ColorInfo;
 import androidx.media3.common.Format;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
+import androidx.media3.common.util.Log;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.DecoderCounters;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -43,6 +44,8 @@ public class DebugTextViewHelper {
   private final Updater updater;
 
   private boolean started;
+  private int lastVideoRenderedCount;
+  private float currentVideoFps;
 
   /**
    * @param player The {@link ExoPlayer} from which debug information should be obtained. Only
@@ -134,6 +137,16 @@ public class DebugTextViewHelper {
     if (format == null || decoderCounters == null) {
       return "";
     }
+    decoderCounters.ensureUpdated();
+    int currentRenderedCount = decoderCounters.renderedOutputBufferCount;
+    // Calculate FPS based on frames rendered since last update
+    currentVideoFps = currentRenderedCount - lastVideoRenderedCount;
+    lastVideoRenderedCount = currentRenderedCount;
+    Log.d("DebugTextViewHelper", "currentVideoFps=" + currentVideoFps);
+    Log.d("DebugTextViewHelper", "getVideoFrameProcessingOffsetAverage=" + getVideoFrameProcessingOffsetAverageString(
+        decoderCounters.totalVideoFrameProcessingOffsetUs,
+        decoderCounters.videoFrameProcessingOffsetCount));
+
     return "\n"
         + format.sampleMimeType
         + "(id:"
@@ -144,6 +157,8 @@ public class DebugTextViewHelper {
         + videoSize.height
         + getColorInfoString(format.colorInfo)
         + getPixelAspectRatioString(videoSize.pixelWidthHeightRatio)
+        + " fps:"
+        + String.format(Locale.US, "%.1f", currentVideoFps)
         + getDecoderCountersBufferCountString(decoderCounters)
         + " vfpo: "
         + getVideoFrameProcessingOffsetAverageString(
