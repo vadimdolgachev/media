@@ -93,6 +93,8 @@ import java.util.Arrays;
   private long anchorSamples;
   /** Total audio samples output (sample-accurate clock). */
   private long totalSamplesOutput;
+  /** Samples at the start of the current chunk (for intra-chunk timestamp precision). */
+  private long samplesAtChunkStart;
 
   private int chunkCount;
   private int currentChunkSize;
@@ -142,7 +144,8 @@ import java.util.Arrays;
       anchorTimeUs = C.TIME_UNSET;
       anchorSamples = 0;
       totalSamplesOutput = 0;
-      Log.d(TAG, "MPEG audio initialized with sample-accurate timing");
+      samplesAtChunkStart = 0;
+      Log.d(TAG, "MPEG audio initialized");
     }
   }
 
@@ -220,6 +223,9 @@ import java.util.Arrays;
   public void onChunkStart(int size) {
     currentChunkSize = size;
     bytesRemainingInCurrentChunk = size;
+    if (isMpegAudio) {
+      samplesAtChunkStart = totalSamplesOutput;
+    }
   }
 
   /**
@@ -231,20 +237,29 @@ import java.util.Arrays;
     if (isMpegAudio) {
       if (mpegAudioHeader != null) {
         if (mpegAudioHeader.sampleRate > 0) {
-          long expectedTimeUs =
-              (totalSamplesOutput * C.MICROS_PER_SECOND)
-                  / mpegAudioHeader.sampleRate;
+          long expectedTimeUs = Util.scaleLargeTimestamp(
+              totalSamplesOutput,
+              C.MICROS_PER_SECOND,
+              mpegAudioHeader.sampleRate);
+          long expectedTimeUsTruncated = (totalSamplesOutput * C.MICROS_PER_SECOND)
+              / mpegAudioHeader.sampleRate;
 
           long driftUs = mpegAudioTimeUs - expectedTimeUs;
+          long precisionGainUs = expectedTimeUs - expectedTimeUsTruncated;
 
-          Log.d(TAG,
-              "AUDIO frame:"
-                  + " chunk=" + currentChunkIndex
-                  + " timeUs=" + mpegAudioTimeUs
-                  + " expectedUs=" + expectedTimeUs
-                  + " driftUs=" + driftUs
-                  + " samples=" + totalSamplesOutput
-          );
+          // Log every ~1 second of audio (1152 samples per MP3 frame at 44100Hz = ~26ms)
+          if (totalSamplesOutput % 44100 == 0 || precisionGainUs > 10000) {
+            Log.d(TAG,
+                "AUDIO DRIFT: sampleRate=" + mpegAudioHeader.sampleRate
+                    + " chunk=" + currentChunkIndex
+                    + " timeUs=" + mpegAudioTimeUs
+                    + " expectedUs=" + expectedTimeUs
+                    + " expectedUsTruncated=" + expectedTimeUsTruncated
+                    + " precisionGainUs=" + precisionGainUs
+                    + " driftUs=" + driftUs
+                    + " samples=" + totalSamplesOutput
+            );
+          }
         }
       }
       return parseMpegAudioIncrementally(input);
@@ -424,14 +439,18 @@ import java.util.Arrays;
           if (anchorTimeUs == C.TIME_UNSET) {
             anchorTimeUs = getChunkTimestampUs(currentChunkIndex);
             anchorSamples = totalSamplesOutput;
-            Log.d(TAG, "Anchored audio timeline: chunkIndex=" + currentChunkIndex
-                + ", anchorTimeUs=" + anchorTimeUs + ", anchorSamples=" + anchorSamples);
+            Log.d(TAG, "AUDIO ANCHOR: chunkIndex=" + currentChunkIndex
+                + ", anchorTimeUs=" + anchorTimeUs
+                + ", initialFrames=" + streamHeaderChunk.initialFrames);
           }
 
-          // Compute timestamp FIRST (start of frame, before adding samples)
-          mpegAudioTimeUs = anchorTimeUs
-              + ((totalSamplesOutput - anchorSamples) * C.MICROS_PER_SECOND)
-              / mpegAudioHeader.sampleRate;
+          // Container timestamp for this chunk (same as video)
+          long containerTimeUs = getChunkTimestampUs(currentChunkIndex);
+          // Sample offset within this chunk for sample-accurate timing
+          long samplesSinceChunkStart = totalSamplesOutput - samplesAtChunkStart;
+          long sampleOffsetUs = samplesSinceChunkStart * C.MICROS_PER_SECOND / mpegAudioHeader.sampleRate;
+
+          mpegAudioTimeUs = containerTimeUs + sampleOffsetUs;
 
           trackOutput.sampleMetadata(
               mpegAudioTimeUs,
@@ -440,11 +459,17 @@ import java.util.Arrays;
               0,
               null);
 
-          // Then accumulate samples for next frame
+          // Accumulate samples
           totalSamplesOutput += mpegAudioHeader.samplesPerFrame;
 
-          Log.d(TAG, "AUDIO frame: chunk=" + currentChunkIndex + " timeUs=" + mpegAudioTimeUs
-              + " samples=" + totalSamplesOutput);
+          // Log periodically
+          if (totalSamplesOutput % 115200 == 0) {
+            Log.d(TAG, "AUDIO: samples=" + totalSamplesOutput
+                + " containerTimeUs=" + containerTimeUs
+                + " sampleOffsetUs=" + sampleOffsetUs
+                + " timeUs=" + mpegAudioTimeUs
+                + " chunk=" + currentChunkIndex + "/" + chunkCount);
+          }
         } else {
           Log.e(TAG, "Invalid frame size: " + mpegAudioHeader.frameSize);
         }
@@ -483,13 +508,14 @@ import java.util.Arrays;
     }
     // Reset MPEG audio timestamp tracking on seek
     if (isMpegAudio) {
-      mpegAudioTimeUs = C.TIME_UNSET;  // No longer used for timing
+      mpegAudioTimeUs = C.TIME_UNSET;
       frameRemaining = 0;
       scratch.reset(0);
       // Reset anchor - will be re-established from first decoded frame after seek
       anchorTimeUs = C.TIME_UNSET;
       anchorSamples = 0;
       totalSamplesOutput = 0;
+      samplesAtChunkStart = 0;
       Log.d(TAG, "Seek to chunk " + currentChunkIndex + ", audio timeline reset");
     }
   }

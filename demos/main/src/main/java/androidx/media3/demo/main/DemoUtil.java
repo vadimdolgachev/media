@@ -91,7 +91,7 @@ public final class DemoUtil {
 
     final DefaultRenderersFactory renderersFactory = new DefaultRenderersFactory(context.getApplicationContext())
         .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
-//        .forceDisableMediaCodecAsynchronousQueueing()
+//        .forceEnableMediaCodecAsynchronousQueueing()
 //        .setEnableAudioFloatOutput(true)
         ;
 
