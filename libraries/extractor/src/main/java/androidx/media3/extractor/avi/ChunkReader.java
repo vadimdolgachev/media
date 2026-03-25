@@ -93,8 +93,6 @@ import java.util.Arrays;
   private long anchorSamples;
   /** Total audio samples output (sample-accurate clock). */
   private long totalSamplesOutput;
-  /** Samples at the start of the current chunk (for intra-chunk timestamp precision). */
-  private long samplesAtChunkStart;
 
   private int chunkCount;
   private int currentChunkSize;
@@ -144,7 +142,6 @@ import java.util.Arrays;
       anchorTimeUs = C.TIME_UNSET;
       anchorSamples = 0;
       totalSamplesOutput = 0;
-      samplesAtChunkStart = 0;
       Log.d(TAG, "MPEG audio initialized");
     }
   }
@@ -223,9 +220,6 @@ import java.util.Arrays;
   public void onChunkStart(int size) {
     currentChunkSize = size;
     bytesRemainingInCurrentChunk = size;
-    if (isMpegAudio) {
-      samplesAtChunkStart = totalSamplesOutput;
-    }
   }
 
   /**
@@ -444,13 +438,9 @@ import java.util.Arrays;
                 + ", initialFrames=" + streamHeaderChunk.initialFrames);
           }
 
-          // Container timestamp for this chunk (same as video)
-          long containerTimeUs = getChunkTimestampUs(currentChunkIndex);
-          // Sample offset within this chunk for sample-accurate timing
-          long samplesSinceChunkStart = totalSamplesOutput - samplesAtChunkStart;
-          long sampleOffsetUs = samplesSinceChunkStart * C.MICROS_PER_SECOND / mpegAudioHeader.sampleRate;
-
-          mpegAudioTimeUs = containerTimeUs + sampleOffsetUs;
+          // Use container timestamp directly - exactly like video does
+          // This guarantees A/V sync alignment
+          mpegAudioTimeUs = getChunkTimestampUs(currentChunkIndex);
 
           trackOutput.sampleMetadata(
               mpegAudioTimeUs,
@@ -465,8 +455,6 @@ import java.util.Arrays;
           // Log periodically
           if (totalSamplesOutput % 115200 == 0) {
             Log.d(TAG, "AUDIO: samples=" + totalSamplesOutput
-                + " containerTimeUs=" + containerTimeUs
-                + " sampleOffsetUs=" + sampleOffsetUs
                 + " timeUs=" + mpegAudioTimeUs
                 + " chunk=" + currentChunkIndex + "/" + chunkCount);
           }
@@ -515,7 +503,6 @@ import java.util.Arrays;
       anchorTimeUs = C.TIME_UNSET;
       anchorSamples = 0;
       totalSamplesOutput = 0;
-      samplesAtChunkStart = 0;
       Log.d(TAG, "Seek to chunk " + currentChunkIndex + ", audio timeline reset");
     }
   }
